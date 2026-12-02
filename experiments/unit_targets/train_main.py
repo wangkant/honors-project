@@ -1,5 +1,12 @@
-"""Unit-target main network per HANDOFF section 4, on the same units/split/val masks
-as bg_model.py, so its masked-frame accuracy/CE is comparable with g."""
+"""Unit-target network on the same units, split and validation masks as bg_model.py,
+so its masked-frame accuracy and cross-entropy are comparable with the composition model.
+
+Conv(5->128, k9) -> Conv(128->128, k9) -> Conv(k20, stride 4) -> position embedding ->
+4 Transformer layers (d=128, 4 heads, pre-norm) -> linear head over K=100 units.
+Input: one-hot bases plus a mask channel. AdamW, lr 1e-3, weight decay 0.01, OneCycle, batch 256.
+
+  python train_main.py <seed> <epochs>
+"""
 import sys, json, time
 import numpy as np, torch, torch.nn as nn, torch.nn.functional as Fn
 
@@ -13,9 +20,8 @@ torch.set_num_threads(30)
 d = np.load("units_iter0.npz")
 X, U = d["X"].astype(np.int64), d["U"]
 N = len(X)
-perm = np.random.default_rng(0).permutation(N)
-ntr = int(0.9 * N)
-tr_idx, va_idx = perm[:ntr], perm[ntr:]
+tr_idx, va_idx = np.nonzero(d["split"] == 0)[0], np.nonzero(d["split"] == 1)[0]
+ntr = len(tr_idx)
 
 def masks(n, r):
     a = r.integers(0, L - SPAN + 1, (n, NSPAN))

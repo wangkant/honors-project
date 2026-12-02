@@ -1,22 +1,22 @@
 """Composition-only background model g: how well can masked-frame units be
 predicted from mono/dinucleotide composition of the visible bases alone?
 
-Rebuilds the HANDOFF setup: 200bp seqs, 20bp frames stride 4 (46/seq),
-canonical 5-mer counts -> L2 -> MiniBatchKMeans K=100 (600k subsample, n_init=3),
-3 random 32bp masks per seq, loss only on fully masked frames, 90/10 split (np seed 0).
+Setup: 200 bp sequences from prep_peaks.py, 20 bp frames at stride 4 (46 per sequence),
+canonical 5-mer counts -> L2 -> MiniBatchKMeans K=100 (600k-frame subsample, n_init=3),
+3 random 32 bp masks per sequence, loss only on fully masked frames, train/valid by chromosome.
+
+  python bg_model.py seqs.npz bg_results.json
 """
-import sys, json, itertools
-import numpy as np, pandas as pd, torch
+import sys, json
+import numpy as np, torch
 from sklearn.cluster import MiniBatchKMeans
 
 L, W, S, K, SPAN, NSPAN, FLANK = 200, 20, 4, 100, 32, 3, 50
 NF = (L - W) // S + 1
 starts = np.arange(NF) * S
 
-df = pd.read_csv(sys.argv[1], sep="\t")
-df = df[df.sequence.str.len().eq(L) & df.sequence.str.fullmatch("[ACGT]+")]
-X = np.frombuffer("".join(df.sequence).encode(), np.uint8).reshape(-1, L)
-X = np.searchsorted(np.frombuffer(b"ACGT", np.uint8), X).astype(np.int64)
+d = np.load(sys.argv[1])
+X = d["X"].astype(np.int64)
 N = len(X)
 print("sequences", N)
 
@@ -29,23 +29,29 @@ rc = np.array([int("".join(str(3 - int(c)) for c in np.base_repr(i, 4).zfill(k)[
 canon_of = np.minimum(np.arange(4 ** k), rc)
 _, canon = np.unique(canon_of, return_inverse=True)
 nc = canon.max() + 1
-ck = canon[kid]
-F = np.zeros((N * NF, nc), np.float32)
-rows = (np.arange(N)[:, None] * NF + np.arange(NF)[None]).ravel()
-for off in range(W - k + 1):
-    np.add.at(F, (rows, ck[:, starts + off].ravel()), 1)
-F /= np.linalg.norm(F, axis=1, keepdims=True)
-rng = np.random.default_rng(0)
-sub = rng.choice(len(F), 600_000, replace=False)
-km = MiniBatchKMeans(K, n_init=3, random_state=0, batch_size=4096).fit(F[sub])
-U = km.predict(F).reshape(N, NF).astype(np.int64)
-del F
-np.savez_compressed("units_iter0.npz", U=U, X=X.astype(np.uint8), activity=df.activity.to_numpy())
+ck = canon[kid].astype(np.int16)
+del kid
+CH = 4096                                               # sequences per chunk
+
+
+def feats(i):
+    c = ck[i:i + CH]
+    F = np.zeros((len(c) * NF, nc), np.float32)
+    rows = (np.arange(len(c))[:, None] * NF + np.arange(NF)[None]).ravel()
+    for off in range(W - k + 1):
+        np.add.at(F, (rows, c[:, starts + off].ravel()), 1)
+    return F / np.linalg.norm(F, axis=1, keepdims=True)
+
+
+sub = np.sort(np.random.default_rng(0).choice(N * NF, min(600_000, N * NF), replace=False))
+fit = np.concatenate([feats(i)[sub[(sub >= i * NF) & (sub < (i + CH) * NF)] - i * NF] for i in range(0, N, CH)])
+km = MiniBatchKMeans(K, n_init=3, random_state=0, batch_size=4096).fit(fit)
+del fit
+U = np.concatenate([km.predict(feats(i)) for i in range(0, N, CH)]).reshape(N, NF).astype(np.int64)
+np.savez_compressed("units_iter0.npz", U=U, X=d["X"], signal=d["signal"], chrom=d["chrom"], split=d["split"])
 
 # --- split and masks
-perm = np.random.default_rng(0).permutation(N)
-ntr = int(0.9 * N)
-tr_idx, va_idx = perm[:ntr], perm[ntr:]
+tr_idx, va_idx = np.nonzero(d["split"] == 0)[0], np.nonzero(d["split"] == 1)[0]
 
 def masks(n, seed):
     r = np.random.default_rng(seed)

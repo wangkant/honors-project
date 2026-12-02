@@ -2,12 +2,12 @@
 import numpy as np
 from scipy.stats import spearmanr
 from sklearn.linear_model import RidgeCV
-from sklearn.model_selection import KFold
+from sklearn.model_selection import GroupKFold
 
 L, W, S = 200, 20, 4
 NF = (L - W) // S + 1
 _d = np.load("units_iter0.npz")
-X, ACT = _d["X"].astype(np.int64), _d["activity"]
+X, SIGNAL, CHROM = _d["X"].astype(np.int64), np.log1p(_d["signal"]), _d["chrom"]
 _l = np.load("labels.npz")
 LABEL, NAMES = _l["label"].astype(np.int64), _l["names"]
 N = len(X)
@@ -47,11 +47,10 @@ def unit_metrics(U):
 
 
 def probe(F):
-    """5-fold ridge on per-sequence features -> Spearman with MPRA activity."""
-    ok = ~np.isnan(ACT)
-    F, y = F[ok], ACT[ok]
+    """5-fold ridge on per-sequence features, folds grouped by chromosome -> Spearman with log peak signal."""
+    y = SIGNAL
     pred = np.zeros(len(y))
-    for tr, te in KFold(5, shuffle=True, random_state=0).split(F):
+    for tr, te in GroupKFold(5).split(F, groups=CHROM):
         mu, sd = F[tr].mean(0), F[tr].std(0) + 1e-6
         r = RidgeCV(np.logspace(-1, 4, 11)).fit((F[tr] - mu) / sd, y[tr])
         pred[te] = r.predict((F[te] - mu) / sd)
